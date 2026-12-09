@@ -45,6 +45,7 @@ from cron.jobs import (
     update_job)
 from cron.constants import NOT_RUNNABLE_ERROR
 from cron.prompt_scan import _scan_cron_prompt
+from cron.run_sessions import run_session_id
 from cron.job_args import (
     _apply_continuity,
     _canonical_skills,
@@ -531,17 +532,15 @@ def _run_session_usage(job_id: str, execution_id: Optional[str]) -> dict[str, An
     if not execution_id:
         return {}
     from hermes_constants import get_hermes_home
-    from persistence.conversation.sessions import SessionWindow
     from persistence.core.errors import PersistenceError
     from persistence_assembly import open_persistence_reader
     # A missing or locked state.db costs the notice its usage line, never the completion.
     try:
         with open_persistence_reader(get_hermes_home()) as reader:
-            run = next((r for r in reader.sessions.list_cron_job_runs(job_id, SessionWindow(limit=50))
-                        if r.cron_execution_id == execution_id), None)
-            if run is None:
+            session_id = run_session_id(reader, job_id, execution_id)
+            if session_id is None:
                 return {}
-            rows = [row for sid in reader.lineage.chain(run.entry.session.session_id)
+            rows = [row for sid in reader.lineage.chain(session_id)
                     if (row := reader.sessions.get(sid)) is not None]
     except (PersistenceError, OSError) as exc:
         logger.debug("cronjob run: run-session usage lookup failed for %s: %s", job_id, exc)

@@ -367,6 +367,33 @@ def _delivery_outcome_label(outcome: Optional[str]) -> str:
     return color(label, label_color)
 
 
+def _execution_run_sessions(records: list[dict[str, Any]]) -> dict[str, str]:
+    """``{execution id: run session id}`` for these ledger rows, from the profile's session store.
+
+    The scheduler admits each fire under ``cron:<job>:<execution>`` (``cron/run_sessions.py``), so
+    this is the one exact join back to the transcript each attempt ran. A missing, locked or
+    foreign ``state.db`` costs the listing its session column, never the execution history.
+    """
+    from cron.run_sessions import run_session_id
+    from hermes_constants import get_hermes_home
+    from persistence.core.errors import PersistenceError
+    from persistence_assembly import open_persistence_reader
+
+    resolved: dict[str, str] = {}
+    try:
+        with open_persistence_reader(get_hermes_home()) as reader:
+            for record in records:
+                execution_id, job_id = record.get("id"), record.get("job_id")
+                if not execution_id or not job_id:
+                    continue
+                session_id = run_session_id(reader, str(job_id), str(execution_id))
+                if session_id is not None:
+                    resolved[str(execution_id)] = session_id
+    except (PersistenceError, OSError):
+        return {}
+    return resolved
+
+
 def cron_runs(job_id: Optional[str] = None, limit: int = 20):
     """Show indexed durable cron execution history, with what became of each run's message."""
     from cron.executions import list_executions
@@ -374,9 +401,11 @@ def cron_runs(job_id: Optional[str] = None, limit: int = 20):
     if not records:
         print("No cron execution attempts recorded.")
         return
+    sessions = _execution_run_sessions(records)
     for record in records:
         print(f"{record.get('id', '?')}  {record.get('status', '?'):<9}  "
               f"delivery={_delivery_outcome_label(record.get('delivery_outcome'))}  "
+              f"session={sessions.get(str(record.get('id'))) or '-'}  "
               f"job={record.get('job_id', '?')}  source={record.get('source', '?')}  "
               f"{record.get('claimed_at', '?')}")
         if record.get("error"):

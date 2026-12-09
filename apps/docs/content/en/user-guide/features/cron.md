@@ -516,6 +516,12 @@ Inspect recent attempts with `hermes cron runs [job-id] --limit 20` (alias:
 (`delivery=delivered`, `NOT delivered`, `nothing sent`, …). Terminal history is bounded; active attempts are never pruned. The
 ledger is included in quick backups.
 
+Each row also names the run session that attempt wrote, as `session=<id>`: the
+scheduler admits a fire as `cron:<job>:<execution>`, so that admission is what
+joins one ledger row to exactly one transcript, and `session=-` means the
+attempt wrote none (a script-only `no_agent` fire, a refused admission, or a
+session since deleted).
+
 Scheduled attempts also record their exact scheduled instant, separately from
 the time they were claimed. If an old `jobs.json` snapshot re-arms an occurrence
 that the retained ledger records as completed, Hermes skips that replay and
@@ -759,9 +765,10 @@ A failed delivery stays visible after later runs:
 - **`last_delivery_error` survives silent runs.** A `[SILENT]` or `no_change`
   tick sends nothing, so it keeps the previous send's error. Only a later send
   clears it.
-- **`hermes cron runs` prints each run's delivery outcome**: `delivered`,
-  `NOT delivered`, `delivery pending`, `not delivered: no target`,
-  `nothing sent` (a silent run) or `notice withheld`.
+- **`hermes cron runs` prints each run's delivery outcome and run session**:
+  `delivered`, `NOT delivered`, `delivery pending`, `not delivered: no target`,
+  `nothing sent` (a silent run) or `notice withheld`, plus `session=<id>` — the
+  transcript that attempt ran, or `-` when it wrote none.
 - **Continuity says when the user never saw the last output.** With
   `continuity=true`, if the previous run's message was refused, had no target,
   or was never confirmed, the injected "previous output" block says so. The

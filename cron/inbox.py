@@ -114,11 +114,10 @@ def file_run(job: dict, content: str) -> Optional[str]:
 
 
 def _run_session(store, job: dict) -> Optional[str]:
-    """This fire's run session: the job's run whose execution is this fire's (delivery runs in the
-    firing scheduler's thread, outside the owner's execution context)."""
-    from persistence.conversation.sessions import SessionWindow
+    """This fire's run session, by its scheduler admission (delivery runs in the firing scheduler's
+    thread, outside the owner's execution context)."""
+    from cron.run_sessions import run_session_id
     execution_id = job.get("execution_id")
     if not execution_id:
         return None
-    runs = store.sessions.list_cron_job_runs(str(job["id"]), SessionWindow(limit=20))
-    return next((str(run.entry.session.session_id) for run in runs if run.cron_execution_id == execution_id), None)
+    return run_session_id(store, str(job["id"]), str(execution_id))
