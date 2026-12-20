@@ -481,6 +481,7 @@ Payload fields below are the exact event-specific fields supplied by each call s
 | `post_compaction` | Observer | Once per committed compaction, on every path: automatic and manual compaction in the agent loop (CLI, TUI, Desktop, gateway hygiene, overflow recovery), the gateway's `/compress` (`session.mutate compress`), Codex app-server compactions, micro-compaction and proactive tool-result pruning. Not fired for attempts that changed nothing (aborted, blocked, refused). Timeout-bounded; return ignored. | `session_id`, `old_session_id`, `kind`, `reason`, `before_tokens`, `after_tokens`, `messages_removed` | Identifiers and counts only. |
 | `post_curator_run` | Observer | After a curator pass wrote its per-run report (`logs/curator/<run>/run.json` + `REPORT.md`), in the process that ran the pass. Return ignored. | `run_dir`, `run_json_path`, `report_md_path`, `dry_run` | Local filesystem paths; the report names skills. |
 | `pre_background_review` | Directive/control | Once per automatic memory/skill review (never `/refine`), after the review fork is built and before its first request. Python plugins only; fail-open. | `model`, `provider`, `routed`, `parent_model`, `parent_provider`, `review_memory`, `session_id`, `platform` | Model routing identifiers only; no conversation content, base URL or credentials. |
+| `pre_session_prune` | Directive/control (fail-closed) | Before the automatic retention sweep deletes candidate rows (`run_auto_prune_and_vacuum`), once for the retention prune (`reason="prune"`) and once for the stale open-empty reap (`reason="stale_open_empty"`). Python plugins only. Returns `{"action": "keep", "session_ids": [...]}` to spare those rows this pass; a callback that raises, times out, or returns a malformed directive keeps every candidate. | `session_ids` (tuple of candidate ids), `reason` (`"prune"` or `"stale_open_empty"`) | Session identifiers only; no message content. |
 | `agent_loop_stopped` | Observer | Immediately after a real running agent is interrupted — gateway `_interrupt_and_clear_session` or TUI/desktop `session.interrupt`; return ignored. | `session_key`, `platform`, `reason`, `invalidation_reason` | Session/routing identifiers and interruption reasons; no message body. |
 | `on_skill_lifecycle` | Observer | After an authoritative skill-usage state change; return ignored. | `action`, `skill_name`, `provenance`, `task_id`, `session_id`, `use_count`, `reused`, `reuse_after_patch` | Exposes the local skill name and provenance. |
 | `subagent_start` | Observer | Child constructed and about to run; return ignored. | `parent_session_id`, `parent_turn_id`, `parent_subagent_id`, `child_session_id`, `child_subagent_id`, `child_role`, `child_goal` | Child goal may contain user/project content. |
@@ -1258,6 +1259,38 @@ def register(ctx):
         if model and "mini" in model:
             return {"action": "skip_skills"}
     ctx.register_hook("pre_background_review", no_skills_on_small_models)
+```
+
+### `pre_session_prune`
+
+Fires before the automatic session-retention sweep (`session_retention.run_auto_prune_and_vacuum`) deletes rows: once for the retention window's `prune_sessions` pass, with `reason="prune"`, and once for the stale open-empty reap (`prune_stale_open_empty_sessions`), with `reason="stale_open_empty"`. Explicit deletes (`hermes sessions delete`) and manual `hermes sessions prune` runs do not fire it.
+
+**Callback signature:**
+
+```python
+def my_callback(session_ids: tuple[str, ...], reason: str, **kwargs):
+```
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `session_ids` | `tuple[str, ...]` | Every candidate id the pass may delete. A superset: pinned and archived rows are included too, so a row that becomes deletable after this call still carries its keep decision. |
+| `reason` | `str` | `"prune"` for the retention-window prune, `"stale_open_empty"` for the stale open-empty reap. |
+
+**Return:** `{"action": "keep", "session_ids": ["..."]}` keeps those rows out of this pass (only candidate ids are honoured). `None` means no opinion. The keep sets of all callbacks are unioned, so any guard can spare a row.
+
+**Fail-closed:** a callback that raises or times out, a dispatch failure, or a malformed return keeps **every** candidate of that call. That is how a coverage gate (mine before prune) refuses to delete rows it cannot vouch for. Callbacks are bounded by `plugins.hook_callback_timeout`. Python plugins only: shell hooks cannot return this directive and are refused at config parse.
+
+**Requiring a guard:** set `sessions.auto_prune_require_guard: true` (default `false`) to skip the whole automatic sweep unless at least one `pre_session_prune` callback is loaded. With it, a disabled or missing plugin, `HERMES_SAFE_MODE=1`, or a safe worker deletes nothing and logs that the guard is unavailable; the sweep result carries `skipped: true` and `guard_unavailable: true`.
+
+**Privacy:** session identifiers and the reason only; no message content.
+
+```python
+def register(ctx):
+    def keep_unharvested(session_ids, reason, **kwargs):
+        done = load_my_export_ledger()
+        keep = [sid for sid in session_ids if sid not in done]
+        return {"action": "keep", "session_ids": keep} if keep else None
+    ctx.register_hook("pre_session_prune", keep_unharvested)
 ```
 
 ### `post_curator_run`

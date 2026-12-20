@@ -1284,11 +1284,14 @@ Without pruning, `state.db` grows without bound — multi-GB files within weeks 
 ```yaml
 sessions:
   auto_prune: true          # default is false — true deletes ended sessions past retention_days
+  auto_prune_require_guard: false  # true: skip the sweep unless a pre_session_prune guard plugin is loaded
   retention_days: 90        # keep ended sessions active within this window
   vacuum_after_prune: true  # reclaim disk space after a pruning sweep
   min_vacuum_interval_days: 30 # don't rewrite the DB more often than this
   min_interval_hours: 24    # don't re-run the sweep more often than this
 ```
+
+With `sessions.auto_prune_require_guard: true`, the automatic sweep is a no-op (`skipped: true`, `guard_unavailable: true`) when no `pre_session_prune` plugin callback is loaded — a disabled or missing plugin, `HERMES_SAFE_MODE=1`, or a safe worker deletes nothing. The default `false` preserves the unguarded sweep for installs without a guard plugin.
 
 Installs that set any of these keys explicitly keep their values; only unset
 keys follow the defaults.

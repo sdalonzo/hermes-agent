@@ -2004,6 +2004,7 @@ Each hook is documented in full on the **[Event Hooks reference](../../user-guid
 | [`post_compaction`](../../user-guide/features/hooks.md#post_compaction) | A compaction committed (any path: auto, `/compress`, gateway, Codex, micro, prune) | `session_id: str, old_session_id: str, kind: str, reason: str, before_tokens: int \| None, after_tokens: int \| None, messages_removed: int \| None` | ignored |
 | [`post_curator_run`](../../user-guide/features/hooks.md#post_curator_run) | A curator pass wrote its report directory | `run_dir: str, run_json_path: str, report_md_path: str, dry_run: bool` | ignored |
 | [`pre_background_review`](../../user-guide/features/hooks.md#pre_background_review) | An automatic memory/skill review fork is built, before its first request (never `/refine`) | `model: str, provider: str, routed: bool, parent_model: str, parent_provider: str, review_memory: bool, session_id: str, platform: str` | `{"action": "skip_skills"}` drops skill work |
+| [`pre_session_prune`](../../user-guide/features/hooks.md#pre_session_prune) | Before the automatic retention sweep deletes candidate sessions (`prune` and the stale open-empty reap) | `session_ids: tuple[str, ...], reason: str` | `{"action": "keep", "session_ids": [...]}` spares those rows; a callback failure or malformed directive fails closed (keeps every candidate) |
 | [`gateway_platform_event`](../../user-guide/features/hooks.md#gateway_platform_event) | An authorized platform-native event is normalized at the gateway boundary (Telegram reactions and message edits; Discord message edits and deletes, thread create and rename; see the [per-event contracts](../../user-guide/features/hooks.md#gateway_platform_event)) | `platform: str, event_type: str, payload: dict` | ignored |
 | `kanban_task_claimed` | A kanban task is claimed (dispatcher process, before the worker spawns) | `task_id: str, board: str \| None, assignee: str \| None, run_id: int \| None, profile_name: str` | ignored |
 | `kanban_task_completed` | A kanban task completes (worker process) | `task_id, board, assignee, run_id, profile_name, summary: str \| None` | ignored |
@@ -2070,6 +2071,7 @@ Every name in `hermes_cli.plugins.VALID_HOOKS` has at least one core fire site. 
 | `post_compaction` | `agent/compaction_events.py` `fire_post_compaction` |
 | `post_curator_run` | `agent/curator.py` `_notify_post_curator_run` |
 | `pre_background_review` | `agent/background_review.py` `_plugin_skips_skill_review`, called from `_run_review_fork` |
+| `pre_session_prune` | `session_retention.py` `_pre_session_prune_keep`, called from `run_auto_prune_and_vacuum` |
 
 ### `pre_llm_call` context injection
 

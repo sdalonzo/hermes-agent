@@ -1120,8 +1120,12 @@ hosted_rooms:
 #
 # Uncomment to change the defaults shown; auto_prune: true bounds the file,
 # auto_prune: false keeps every ended session and silences the low-disk prompt.
+# auto_prune_require_guard: true makes the automatic sweep a no-op unless a
+# pre_session_prune plugin guard is loaded and answers (missing plugin, disabled
+# plugins or safe mode deletes nothing). Default false.
 # sessions:
 #   auto_prune: false
+#   auto_prune_require_guard: false
 #   retention_days: 90
 #   vacuum_after_prune: true
 #   min_vacuum_interval_days: 30

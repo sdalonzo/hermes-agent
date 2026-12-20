@@ -298,6 +298,17 @@ def test_stale_open_empty_prune_reaps_only_state_owned_empty_old_rows(backend, s
     assert store_a.maintenance.prune_stale_open_empty_sessions(media_root=MEDIA_ROOT) == ()
 
 
+def test_stale_open_empty_prune_spares_excluded_ids(backend, scope_a):
+    store_a = backend.open(scope_a)
+    now = time.time()
+    _seed(backend, scope_a, _cron_open("soe-keep", now - 3 * _DAY), _cron_open("soe-drop", now - 3 * _DAY))
+    # CONTRACT: the prune guard's keep set removes a stale empty row from the reap; the rest is still reaped.
+    assert store_a.maintenance.prune_stale_open_empty_sessions(
+        media_root=MEDIA_ROOT, exclude_ids=("soe-keep",)) == (SessionId("soe-drop"),)
+    assert store_a.sessions.get(SessionId("soe-keep")) is not None
+    assert store_a.sessions.get(SessionId("soe-drop")) is None
+
+
 def test_stale_open_empty_prune_spares_live_process_owned_sources(backend, scope_a):
     store_a = backend.open(scope_a)
     now = time.time()

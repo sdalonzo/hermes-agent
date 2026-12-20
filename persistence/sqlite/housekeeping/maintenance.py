@@ -268,12 +268,14 @@ _PRUNE_FILTER_NAMES = frozenset(name for name, _, _ in _PRUNE_FILTERS) | {"archi
 
 def _prune_filter_where(*, archived: Optional[bool] = None, include_pinned: bool = False,
                         lineage_tips_only: bool = False, include_open: bool = False,
-                        **filters) -> tuple[str, list]:
+                        exclude_ids: tuple[str, ...] = (), **filters) -> tuple[str, list]:
     """Shared WHERE clause for bulk prune/archive selection (alias ``s``): ``_PRUNE_FILTERS``
     AND together, only ended sessions are ever candidates, ``archived`` is tri-state
     (None = both), ``*_like`` are case-insensitive substrings, the rest exact.
     ``lineage_tips_only`` (bulk archive) drops compression ancestors: they are archived with
     their tip, never on their own age, and the canonical Bot Chat (the idle sweep's exemption).
+    ``exclude_ids`` drops named rows from the selection (the prune guard's keep set), before the
+    lineage rule so a kept continuation keeps its ancestors too.
     ``include_open`` lifts the ended guard for reversible archive only, never for prune/delete."""
     unknown = set(filters) - _PRUNE_FILTER_NAMES
     if unknown:
@@ -293,6 +295,9 @@ def _prune_filter_where(*, archived: Optional[bool] = None, include_pinned: bool
             new_clauses, new_params = build(value)
             clauses.extend(new_clauses)
             params.extend(new_params)
+    if exclude_ids:
+        clauses.append("s.id NOT IN (SELECT value FROM json_each(?))")
+        params.append(json.dumps(list(exclude_ids)))
     if isinstance(archived, bool):
         clauses.append(f"s.archived = {int(archived)}")
     # Pinned is a durable "keep" flag: bulk prune/delete/archive exclude pinned rows unless opted in.
@@ -363,13 +368,16 @@ class SQLiteSessionMaintenance(SessionPortability):
     # ── prune and sweeps ──────────────────────────────────────────────────
 
     def prune_sessions(self, older_than_days: Optional[float] = 90, source: Optional[str] = None, *,
-                       criteria: PruneCriteria = PruneCriteria(), exclude_active_write_guards: bool = False,
+                       criteria: PruneCriteria = PruneCriteria(), exclude_ids: tuple[str, ...] = (),
+                       exclude_active_write_guards: bool = False,
                        media_root: str) -> PruneResult:
         filters = asdict(criteria)
         if filters.get("include_open"):
             # Deletion is not reversible, so the ended-session guard is structural here: the
             # archive-only escape hatch must never reach the delete path.
             raise ValueError("prune_sessions() never deletes open sessions: include_open is archive-only")
+        if exclude_ids:
+            filters["exclude_ids"] = tuple(str(sid) for sid in exclude_ids)
         where, where_params = _prune_where(older_than_days, source, filters, whole_lineages=True)
         removed_ids: list[str] = []
         incomplete = False
@@ -478,7 +486,7 @@ class SQLiteSessionMaintenance(SessionPortability):
                     logger.warning("prune_empty_ghost_sessions deferred prompt cleanup after %d deletes", len(removed_ids))
         return tuple(SessionId(sid) for sid in removed_ids)
 
-    def prune_stale_open_empty_sessions(self, *, media_root: str) -> tuple[SessionId, ...]:
+    def prune_stale_open_empty_sessions(self, *, media_root: str, exclude_ids: tuple[str, ...] = ()) -> tuple[SessionId, ...]:
         cutoff = time.time() - STALE_OPEN_EMPTY_MIN_AGE.total_seconds()
         srcs = STALE_OPEN_EMPTY_SOURCES
         removed_ids: list[str] = []
@@ -490,7 +498,10 @@ class SQLiteSessionMaintenance(SessionPortability):
                 f"AND {_sql_session_last_active('sessions')} < ? "
                 "AND NOT EXISTS (SELECT 1 FROM messages WHERE messages.session_id = sessions.id)"
             )
-            stale_params = (*srcs, cutoff, cutoff)
+            stale_params: tuple = (*srcs, cutoff, cutoff)
+            if exclude_ids:
+                stale_predicate += " AND sessions.id NOT IN (SELECT value FROM json_each(?))"
+                stale_params = (*stale_params, json.dumps([str(sid) for sid in exclude_ids]))
             with holder._read_ctx() as rconn:
                 candidate_ids = [r[0] for r in rconn.execute(
                     f"SELECT id FROM sessions WHERE {stale_predicate}", stale_params

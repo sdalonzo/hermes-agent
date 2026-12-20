@@ -223,11 +223,17 @@ VALID_HOOKS: set[str] = {
     # Return {"action": "skip_skills"} to skip a skill-only review or run a memory/combined one
     # memory-only (skill_manage undispatchable). Fail-open.
     "pre_background_review",
+    # pre_session_prune: before the automatic retention sweep deletes candidate rows (session_retention
+    # .run_auto_prune_and_vacuum). Kwargs: session_ids (tuple[str, ...], candidate ids; no content),
+    # reason ("prune" | "stale_open_empty"). Return {"action": "keep", "session_ids": [...]} to spare
+    # those rows this pass. The sweep calls it through invoke_hook_checked and fails CLOSED: a callback
+    # that raises, times out, or returns a malformed directive keeps every candidate of that call.
+    "pre_session_prune",
 }
 
 # Hooks whose directive the shell-hook response parser has no channel for. VALID_HOOKS doubles as
 # the shell-hook allow-list, so these are refused loudly instead of having output silently ignored.
-SHELL_UNSUPPORTED_HOOKS: set[str] = {"transform_api_error_classification", "pre_background_review"}
+SHELL_UNSUPPORTED_HOOKS: set[str] = {"transform_api_error_classification", "pre_background_review", "pre_session_prune"}
 
 _env_enabled = env_var_enabled  # imported by plugins/memory
 
@@ -1177,6 +1183,16 @@ async def ainvoke_hook(hook_name: str, **kwargs: Any) -> list[Any]:
     """:func:`invoke_hook` for callers on an event loop: ``async def`` callbacks are awaited
     there instead of bridged through a helper thread (see ``PluginManager.ainvoke_hook``)."""
     return await _delivery_manager().ainvoke_hook(hook_name, **kwargs)
+
+
+def invoke_hook_checked(hook_name: str, **kwargs: Any) -> tuple[list[Any], list[Any]]:
+    """:func:`invoke_hook` plus the callbacks that raised or timed out.
+
+    Fail-closed callers (``pre_session_prune``) must tell "a registered guard failed" apart from
+    "no guard answered": both leave no result in :func:`invoke_hook`. The failed list names the
+    callback each time; an empty list means every registered callback answered.
+    """
+    return _delivery_manager().invoke_hook_checked(hook_name, **kwargs)
 
 
 def render_system_prompt_sections(session_info: Mapping[str, Any]) -> list[RenderedPluginSystemPromptSection]:

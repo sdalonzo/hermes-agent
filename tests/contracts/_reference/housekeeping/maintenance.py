@@ -347,10 +347,14 @@ class InMemoryMaintenance:
             prunable=len(prunable), total=total, prunable_bytes=measured(prunable), total_bytes=measured(list(transcripts)) if measure_total_bytes else None,
         )
 
-    def prune_sessions(self, older_than_days: Optional[float] = 90, source: Optional[str] = None, *, criteria: PruneCriteria = PruneCriteria(), exclude_active_write_guards: bool = False, media_root: str) -> PruneResult:
+    def prune_sessions(self, older_than_days: Optional[float] = 90, source: Optional[str] = None, *, criteria: PruneCriteria = PruneCriteria(), exclude_ids: tuple[str, ...] = (), exclude_active_write_guards: bool = False, media_root: str) -> PruneResult:
         if criteria.include_open:
             raise ValueError("prune_sessions() never deletes open sessions: include_open is archive-only")
-        selected = self._whole_lineages(self._selected(self._resolved(older_than_days, criteria), source))
+        excluded = {str(sid) for sid in exclude_ids}
+        selected = self._whole_lineages([
+            pair for pair in self._selected(self._resolved(older_than_days, criteria), source)
+            if str(pair[1].session_id) not in excluded
+        ])
         scope = self._scope
         sessions = self._backend.sessions
         with authority_state(self._backend, scope).transaction() as staged:
@@ -383,15 +387,16 @@ class InMemoryMaintenance:
             sessions._retire_staged(staged.scope, staged.authority, ghosts, media_root)
         return tuple(SessionId(sid) for sid in ghosts)
 
-    def prune_stale_open_empty_sessions(self, *, media_root: str) -> tuple[SessionId, ...]:
+    def prune_stale_open_empty_sessions(self, *, media_root: str, exclude_ids: tuple[str, ...] = ()) -> tuple[SessionId, ...]:
         cutoff = time.time() - STALE_OPEN_EMPTY_MIN_AGE.total_seconds()
         sessions = self._backend.sessions
         transcripts = _messages_namespace(self._backend, self._scope)["transcripts"]
         tail = self._pinned_tail()
+        excluded = {str(sid) for sid in exclude_ids}
         with authority_state(self._backend, self._scope).transaction() as staged:
             candidates = [
                 sid for sid, row in staged.scope.get("sessions", {}).items()
-                if row["ended_at"] is None and row["source"] in STALE_OPEN_EMPTY_SOURCES
+                if sid not in excluded and row["ended_at"] is None and row["source"] in STALE_OPEN_EMPTY_SOURCES
                 and row["title"] is None and not (row.get("pinned") or sid in tail)
                 and row["started_at"].timestamp() < cutoff and self._recency(row) < cutoff
                 and not (sid in transcripts and transcripts[sid].rows)

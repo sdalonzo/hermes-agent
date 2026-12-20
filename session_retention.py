@@ -16,7 +16,7 @@ from hermes_startup_watchdog import report_startup_progress
 from persistence.core.admin import AdminUnsupported, StoreAdmin
 from persistence.core.artifacts import SessionArtifacts
 from persistence.core.identity import SessionId
-from persistence.housekeeping.maintenance import AUTO_PRUNE_STALE_OPEN_SOURCES, PruneCriteria
+from persistence.housekeeping.maintenance import AUTO_PRUNE_STALE_OPEN_SOURCES, STALE_OPEN_EMPTY_MIN_AGE, PruneCriteria
 
 # caplog tests pin the "hermes_state" logger name.
 logger = logging.getLogger("hermes_state")
@@ -186,18 +186,87 @@ def _seconds_since(now: float, raw) -> Optional[float]:
         return None
 
 
+def _prune_guard_candidates(store, *, cutoff: float, open_only: bool = False) -> tuple[str, ...]:
+    """Candidate session ids the sweep could delete as of *cutoff*, for the ``pre_session_prune`` guard.
+
+    A superset: every session inactive before *cutoff*, pinned and archived included, so a row that
+    becomes deletable after the guard answers (unpinned, ended) still carries its keep decision.
+    """
+    criteria = PruneCriteria(last_active_before=cutoff, include_open=True, include_pinned=True)
+    rows = store.maintenance.list_prune_candidates(criteria=criteria)
+    return tuple(row.session_id for row in rows if not open_only or row.ended_at is None)
+
+
+def _pre_session_prune_keep(session_ids: Sequence[str], *, reason: str) -> frozenset[str]:
+    """Ask ``pre_session_prune`` plugins which candidate sessions must be spared this pass.
+
+    Fail-closed: a callback that raises or times out, a dispatch error, or a malformed directive
+    keeps every candidate in *session_ids*.
+    """
+    ids = tuple(session_ids)
+    if not ids:
+        return frozenset()
+    try:
+        from hermes_cli.plugins import invoke_hook_checked
+
+        results, failed = invoke_hook_checked("pre_session_prune", session_ids=ids, reason=reason)
+    except Exception:  # health: allow BLE001 -- a guard that cannot run keeps every candidate
+        logger.warning("pre_session_prune dispatch failed; keeping %d session(s)", len(ids), exc_info=True)
+        return frozenset(ids)
+    if failed:
+        logger.warning("pre_session_prune callback failed; keeping %d session(s)", len(ids))
+        return frozenset(ids)
+    candidates = set(ids)
+    keep: set[str] = set()
+    for result in results:
+        if not isinstance(result, dict) or result.get("action") != "keep":
+            logger.warning("pre_session_prune returned an invalid directive; keeping %d session(s)", len(ids))
+            return frozenset(ids)
+        kept = result.get("session_ids")
+        if not isinstance(kept, (list, tuple)) or not all(isinstance(sid, str) for sid in kept):
+            logger.warning("pre_session_prune directive has invalid session_ids; keeping %d session(s)", len(ids))
+            return frozenset(ids)
+        keep.update(sid for sid in kept if sid in candidates)
+    return frozenset(keep)
+
+
+def _config_requires_guard() -> bool:
+    """Read ``sessions.auto_prune_require_guard`` from the active profile config (fail-closed on error)."""
+    try:
+        from hermes_cli.config import load_config_readonly
+
+        cfg = load_config_readonly() or {}
+    except Exception:  # health: allow BLE001 -- an unreadable config keeps the guard required
+        return True
+    section = cfg.get("sessions")
+    return bool(section.get("auto_prune_require_guard", False)) if isinstance(section, dict) else False
+
+
+def _prune_guard_available() -> bool:
+    """True when a ``pre_session_prune`` plugin callback is loaded; a failed lookup counts as absent."""
+    try:
+        from hermes_cli.plugins import has_hook
+
+        return bool(has_hook("pre_session_prune"))
+    except Exception:  # health: allow BLE001 -- a guard lookup that cannot run keeps everything
+        return False
+
+
 def run_auto_prune_and_vacuum(
     store, admin: StoreAdmin | AdminUnsupported | None, *, store_home, media_root: str, retention_days: int = 90, min_interval_hours: int = 24, vacuum: bool = True,
     sessions_dir: Optional[Path] = None, min_vacuum_interval_days: int = 30,
     min_vacuum_freelist_ratio: float = AUTO_VACUUM_MIN_FREELIST_RATIO,
+    require_guard: Optional[bool] = None,
 ) -> dict[str, Any]:
     """Idempotent startup auto-maintenance (never raises): prune inactive sessions, reap stale open state-owned rows, optional VACUUM.
 
     Only a completed regular prune stamps ``last_auto_prune`` to start the ``min_interval_hours`` throttle. Stale-open reconciliation: cron, kanban, subagent and one-shot CLI rows never set ``ended_at`` when their process dies and prune only deletes ended rows, so after pruning, open rows from ``AUTO_PRUNE_STALE_OPEN_SOURCES`` older than ``retention_days`` are closed (``startup_orphan_reap``); they stay resumable and age from their close. Untitled, message-less open rows of the fire-driven subset ``STALE_OPEN_EMPTY_SOURCES`` hold nothing to resume, so they are deleted outright once ``STALE_OPEN_EMPTY_MIN_AGE`` old and equally idle (``reaped_open_empty``) instead of waiting out the sweep. Transcript files of pruned sessions under *sessions_dir* are removed in the same sweep. Messaging and UI sources are never touched here.
 
-    *admin* is the store's physical admin handle, or ``AdminUnsupported`` (or None) when the backend has none. With it, the pass holds the auto-maintenance lock (held elsewhere: skipped) and may VACUUM: only when rows were freed, ``min_vacuum_interval_days`` passed since ``last_vacuum``, no other holder blocks it and the freelist ratio is above ``min_vacuum_freelist_ratio``. Without it, the lock and VACUUM steps are skipped. Returns ``{"skipped", "pruned", "reaped_open_empty", "closed", "vacuumed"}`` plus ``"freelist_ratio"`` when a VACUUM was considered, ``"vacuum_skipped_holders"`` when holders blocked it and ``"error"`` on failure.
+    *admin* is the store's physical admin handle, or ``AdminUnsupported`` (or None) when the backend has none. With it, the pass holds the auto-maintenance lock (held elsewhere: skipped) and may VACUUM: only when rows were freed, ``min_vacuum_interval_days`` passed since ``last_vacuum``, no other holder blocks it and the freelist ratio is above ``min_vacuum_freelist_ratio``. Without it, the lock and VACUUM steps are skipped. Returns ``{"skipped", "pruned", "reaped_open_empty", "closed", "vacuumed"}`` plus ``"freelist_ratio"`` when a VACUUM was considered, ``"vacuum_skipped_holders"`` when holders blocked it and ``"error"`` on failure. With ``require_guard`` true (or None, read from ``sessions.auto_prune_require_guard`` in the active profile config) the sweep skips (``skipped: true``, ``guard_unavailable: true``) unless a ``pre_session_prune`` plugin callback is loaded, so a missing/disabled guard or safe mode cannot delete unguarded.
     """
     result: dict[str, Any] = {"skipped": False, "pruned": 0, "reaped_open_empty": 0, "closed": 0, "vacuumed": False}
+    if require_guard is None:
+        require_guard = _config_requires_guard()
     if retention_days is None or retention_days < 0:
         # A negative retention would build a future cutoff and match every ended
         # session; auto_prune=false is the disable switch, not a negative bound.
@@ -221,13 +290,24 @@ def run_auto_prune_and_vacuum(
         if since_prune is not None and since_prune < min_interval_hours * 3600:
             result["skipped"] = True
             return result
+        if require_guard and not _prune_guard_available():
+            result["skipped"] = True
+            result["guard_unavailable"] = True
+            logger.warning(
+                "state.db auto-maintenance skipped: sessions.auto_prune_require_guard is true but "
+                "no pre_session_prune plugin guard is loaded (plugin disabled, safe mode or safe "
+                "worker); nothing deleted")
+            return result
         # Prune first: orphans closed below get a full retention window.
         # Startup-watchdog leases: each long step is I/O-bound (near-zero CPU), which the
         # watchdog's CPU fallback misreads as a parked deadlock; the lease is renewed per step.
         report_startup_progress(900.0, phase="state_db_auto_prune")
+        cutoff = now - float(retention_days) * 86400.0
+        kept_prune = _pre_session_prune_keep(_prune_guard_candidates(store, cutoff=cutoff), reason="prune")
         try:
-            outcome = prune_with_cleanup(store, store_home, sessions_dir, older_than_days=retention_days,
-                                         exclude_active_write_guards=True, media_root=media_root)
+            outcome = prune_with_cleanup(
+                store, store_home, sessions_dir, criteria=PruneCriteria(last_active_before=cutoff),
+                exclude_ids=tuple(sorted(kept_prune)), exclude_active_write_guards=True, media_root=media_root)
         except Exception as exc:
             result["pruned"] = len(getattr(exc, "committed_ids", ()))
             raise
@@ -238,8 +318,12 @@ def run_auto_prune_and_vacuum(
         # open row keeps weighing on every live-session iteration. Isolated like the VACUUM step:
         # a failing reap must not starve the sweep or the throttle stamp below it.
         report_startup_progress(900.0, phase="state_db_auto_open_empty_reap")
+        empty_cutoff = now - STALE_OPEN_EMPTY_MIN_AGE.total_seconds()
+        kept_empty = _pre_session_prune_keep(
+            _prune_guard_candidates(store, cutoff=empty_cutoff, open_only=True), reason="stale_open_empty")
         try:
-            reaped = store.maintenance.prune_stale_open_empty_sessions(media_root=media_root)
+            reaped = store.maintenance.prune_stale_open_empty_sessions(
+                media_root=media_root, exclude_ids=tuple(sorted(kept_empty)))
         except Exception as exc:  # health: allow BLE001 -- a failing reap never blocks the sweep
             reaped = getattr(exc, "committed_ids", ())
             logger.warning("state.db stale open-empty reap failed: %s", exc)

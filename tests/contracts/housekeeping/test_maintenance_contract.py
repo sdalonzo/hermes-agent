@@ -323,6 +323,22 @@ def test_prune_source_filter_composes(backend, scope_a):
     assert store_a.sessions.get(SessionId("s-prune-cli")) is not None
 
 
+def test_prune_exclude_ids_spares_named_rows_and_their_ancestors(backend, scope_a):
+    store_a = backend.open(scope_a)
+    root = _payload("s-ex-root", ended_at=_BASE + 10, end_reason=END_REASON_COMPRESSION)
+    tip = _payload("s-ex-tip", parent="s-ex-root", ended_at=_BASE + 20, end_reason="done")
+    other = _payload("s-ex-other", ended_at=_BASE + 20, end_reason="done")
+    store_a.maintenance.import_sessions([root, tip, other])
+    criteria = PruneCriteria(last_active_before=time.time() + 60)
+    removed = store_a.maintenance.prune_sessions(
+        criteria=criteria, exclude_ids=("s-ex-tip",), media_root=MEDIA_ROOT)
+    # CONTRACT: a guard's keep set spares the named row and, by the whole-lineage rule, its compression ancestor.
+    assert removed.deleted_ids == (SessionId("s-ex-other"),)
+    assert store_a.sessions.get(SessionId("s-ex-tip")) is not None
+    assert store_a.sessions.get(SessionId("s-ex-root")) is not None
+    assert store_a.sessions.get(SessionId("s-ex-other")) is None
+
+
 def test_prune_spares_the_unpinned_continuations_of_a_pinned_segment(backend, scope_a):
     store_a = backend.open(scope_a)
     root, tip = SessionId("s-pin-root"), SessionId("s-pin-tip")

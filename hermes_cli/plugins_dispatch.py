@@ -44,6 +44,8 @@ _HOOK_TIMEOUT_BOUNDED_HOOKS: set[str] = {
     "on_tool_start", "post_tool_call", "transform_terminal_output", "transform_tool_result", "transform_llm_output",
     "pre_llm_call", "post_llm_call", "pre_api_request", "post_api_request", "api_request_error",
     "pre_auxiliary_call", "post_auxiliary_call", "pre_verify", "pre_background_review", "on_session_start", "on_session_end", "on_session_open",
+    # Retention sweep's delete guard: the sweep keeps every candidate when this callback fails.
+    "pre_session_prune",
     # Fail-open consumer on every inbound gateway message: a hung plugin must not stall the profile.
     "post_gateway_admission",
     # Observer on every local session's commands, fired by the gateway (gateway/session_commands.py).
@@ -275,6 +277,7 @@ def resolve_plugin_command_result(result: Any) -> Any:
 
 
 class PluginDispatchMixin:
+    _hooks: dict[str, list[Callable]]
     _hook_owners: dict[tuple[str, int], str]
 
     @staticmethod
@@ -322,6 +325,23 @@ class PluginDispatchMixin:
         if hook_name != "gateway_platform_event":
             kwargs.setdefault("telemetry_schema_version", OBSERVER_SCHEMA_VERSION)
         return self._run_hook_callbacks(hook_name, self._hooks.get(hook_name, []), kwargs)
+
+    def invoke_hook_checked(self, hook_name: str, **kwargs: Any) -> tuple[list[Any], list[Any]]:
+        """``invoke_hook`` plus the callbacks that raised or timed out (``(results, failed)``).
+
+        Same isolation and payload narrowing. A fail-closed guard (``pre_session_prune``) must see
+        the difference between "no callback answered" and "a callback failed": ``invoke_hook``
+        drops both from its result list.
+        """
+        from agent.safe_worker_policy import safe_worker_enabled
+
+        if safe_worker_enabled():
+            return [], []
+        if hook_name != "gateway_platform_event":
+            kwargs.setdefault("telemetry_schema_version", OBSERVER_SCHEMA_VERSION)
+        failed: list[Any] = []
+        results = self._run_hook_callbacks(hook_name, self._hooks.get(hook_name, []), kwargs, failed)
+        return results, failed
 
     def _tracked_hook_owner(self, hook_name: str, cb: Callable) -> Optional[str]:
         """Return the owning plugin id recorded by :meth:`track_hook`, or ``None`` if untracked."""
